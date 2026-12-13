@@ -127,6 +127,12 @@ def check_reasoning(request, row, performance, creative, problems):
             problems.append("Creative change cites a frame that the agent did not inspect")
         if rec["source_id"] not in references or not rec["proposed_change"].strip():
             problems.append("Creative change is missing a citation or a description")
+        if creative and creative["method"] == "windows_ocr":
+            frame = next((item for item in creative["frames"] if item["reference"] == rec["reference"]), None)
+            if frame and frame.get("at"):
+                quote = frame["observation"]["exact_visible_text"]
+                if quote and quote not in rec["proposed_change"]:
+                    problems.append("Creative change omits the text read from the cited video frame")
 
 
 def check_worked_example(row, expected, problems):
@@ -172,7 +178,7 @@ def evaluate(store, request, row, trace, expected):
     if trace["decision"] != row:
         problems.append("The published row does not match the traced decision")
     stages = {call["stage"] for call in trace["model_calls"]}
-    if "plan" not in stages or creative and creative["frames"] and "inspect_creative" not in stages:
+    if "plan" not in stages or creative and creative["method"] == "ollama" and "inspect_creative" not in stages:
         problems.append("Trace is missing a required model call")
     cited = {reference["source_id"] for reference in row["evidence_refs_json"]}
     allowed = expected_ids(request, brief, performance, creative)

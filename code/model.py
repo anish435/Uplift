@@ -2,6 +2,8 @@
 
 import base64
 import json
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -119,16 +121,36 @@ def load_frames(dataset, media_path, segments):
         capture.release()
 
 
-def inspect_creative(dataset, ad, segments, model):
+def recognize_windows_text(image):
+    script = Path(__file__).with_name("windows_ocr.ps1")
+    with tempfile.TemporaryDirectory(prefix="campaign-ocr-") as directory:
+        frame = Path(directory) / "frame.jpg"
+        frame.write_bytes(base64.b64decode(image))
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+             "-ImagePath", str(frame)],
+            capture_output=True, encoding="utf-8", timeout=30,
+        )
+        if result.returncode:
+            raise RuntimeError(f"Windows OCR failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+
+def inspect_creative(dataset, ad, segments, model, windows_ocr=False):
     metadata = {key: ad[key] for key in ("ad_id", "ad_copy", "cta", "media_path")}
     if not ad["media_path"]:
-        return {"ad": metadata, "frames": []}
+        return {"ad": metadata, "frames": [], "method": "catalog"}
     frames, images = load_frames(dataset, ad["media_path"], segments)
-    observation = model.ask(
-        "inspect_creative",
-        "Inspect this still image from an ad. Describe visible people, objects and actions, "
-        "and transcribe any prominent readable on-screen text verbatim. Use an empty string "
-        "if the text is illegible. Never guess unseen objects or dialogue.",
-        {"frame": frames[0]}, object_schema(visible_scene=STRING, exact_visible_text=STRING), images,
-    )
-    return {"ad": metadata, "frames": [{**frames[0], "observation": observation}]}
+    if windows_ocr:
+        method = "windows_ocr"
+        observation = {"visible_scene": "", "exact_visible_text": recognize_windows_text(images[0])}
+    else:
+        method = "ollama"
+        observation = model.ask(
+            "inspect_creative",
+            "Inspect this still image from an ad. Describe visible people, objects and actions, "
+            "and transcribe any prominent readable on-screen text verbatim. Use an empty string "
+            "if the text is illegible. Never guess unseen objects or dialogue.",
+            {"frame": frames[0]}, object_schema(visible_scene=STRING, exact_visible_text=STRING), images,
+        )
+    return {"ad": metadata, "method": method, "frames": [{**frames[0], "observation": observation}]}

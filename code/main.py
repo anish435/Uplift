@@ -18,7 +18,8 @@ using only the supplied evidence. Return the requested JSON object.
 Write compact JSON with each text field under 45 words. List each booking and each
 completed comparison at most once. End your response immediately after the outer closing brace.
 
-Rank the fundable candidate keys you would book. Include the best supported booking in each
+Rank the fundable candidate keys you would book. Copy each key exactly without market names,
+parentheses, or commentary. Include the best supported booking in each
 appropriate market and put your best use of a marginal dollar first. The runner applies hard
 caps and keeps the unspendable balance. Exclude any candidate that does not meet the constraint
 or that the request closes. Discuss relevant weaker or pending variants and their decision
@@ -27,7 +28,9 @@ deadline implications in your rationale. Do not infer causal effects from unrela
 For each relevant analyzed comparison, describe the changed element and the actual controls.
 The runner will attach the observed metrics for both arms. If the request asks for a follow-up
 creative test, propose exactly one concrete edit. For a new video opening, put the supplied
-inspected scene first and describe the visible object, action, or text it contains. Give the
+inspected scene first and describe the visible object, action, or text it contains. If the
+inspection gives on-screen text only, cite the relevant words and avoid inventing a scene.
+Give the
 treatment a short name. The runner attaches the frame timestamp and a decision rule that requires
 both a better primary result and compliance with the secondary limit. Segment engagement can
 motivate the test. It cannot establish qualified outcome lift. Leave all creative test fields
@@ -46,6 +49,16 @@ PLANNER_SCHEMA = object_schema(
         element=STRING, proposed_change=STRING, treatment_name=STRING,
     ),
 )
+
+
+def planner_schema(candidate_rows):
+    bookings = [key for key, candidate in candidate_rows.items() if can_fund(candidate)]
+    fields = dict(PLANNER_SCHEMA["properties"])
+    fields["ranked_bookings"] = {
+        **array_schema({**STRING, "enum": bookings} if bookings else STRING),
+        "maxItems": len(bookings),
+    }
+    return object_schema(**fields)
 
 
 def money(value):
@@ -139,7 +152,7 @@ def attach_comparisons(model_plan, arm_metrics):
             "status": "analyzed", "comparison_id": comparison_id,
             "arms": [arm["arm_id"] for arm in arms], "varied": comparison["varied"],
             "held_fixed": comparison["held_fixed"],
-            "finding": ". ".join(measurements) + ". " + comparison["interpretation"],
+            "finding": ". ".join(measurements) + ".",
             "arm_metrics": arms,
         })
     return results
@@ -154,9 +167,16 @@ def attach_creative(request, model_plan, creative, comparisons):
     frame = creative["frames"][0]
     ad_id = creative["ad"]["ad_id"]
     source_id = frame.get("segment_id", ad_id)
+    observation = frame["observation"]
+    proposed_change = test["proposed_change"]
+    treatment = test["treatment_name"]
+    if creative["method"] == "windows_ocr" and frame.get("at") and observation["exact_visible_text"]:
+        quote = observation["exact_visible_text"]
+        proposed_change = f"Open with the existing shot at {frame['reference']} showing “{quote}”."
+        treatment = f"Open with the {frame['reference']} shot"
     recommendation = {
         "ad_variant_id": ad_id, "element": test["element"], "reference": frame["reference"],
-        "proposed_change": test["proposed_change"], "source_id": source_id,
+        "proposed_change": proposed_change, "source_id": source_id,
     }
     objective = request["objective"]
     goal = {
@@ -167,20 +187,60 @@ def attach_creative(request, model_plan, creative, comparisons):
     secondary = request["secondary_metric"].replace("_", " ")
     comparisons.append({
         "status": "proposed", "comparison_id": None,
-        "arms": [f"Current {test['element']}", test["treatment_name"]],
+        "arms": [f"Current {test['element']}", treatment],
         "varied": [test["element"]],
         "held_fixed": ["audience", "placement", "offer", "ad copy", "CTA", "spend per arm"],
         "decision_rule": f"Adopt the edit after both arms settle if it {goal} and "
                          f"its {secondary} is {request['secondary_operator']} {request['secondary_limit_pct']}%.",
     })
-    observation = frame["observation"]
-    detail = f"Inspected frame at {frame['at'] if 'at' in frame else frame['reference']}: {observation['visible_scene']}"
+    detail = f"Inspected frame at {frame.get('at', frame['reference'])}."
+    if observation["visible_scene"]:
+        detail += f" {observation['visible_scene']}"
     if observation["exact_visible_text"]:
         detail += f" Readable text: {observation['exact_visible_text']}"
     return [recommendation], [(ad_id, creative["ad"]["media_path"]), (source_id, detail)]
 
 
-def choose_media(store, performance, candidate_rows, model):
+def summarize_decision(request, allocations, unallocated, candidates, ads):
+    primary_label = request["objective"].replace("_", " ")
+    secondary_label = request["secondary_metric"].replace("_", " ")
+    deadline = request["decision_deadline"]
+    catalog = {ad["ad_id"]: ad for ad in ads}
+    funded = {(item["ad_variant_id"], item["scope"]["scope_id"]): item["allocation_usd"] for item in allocations}
+    parts = []
+    for (ad_id, scope_id), amount in funded.items():
+        candidate = candidates[ad_id, scope_id]
+        primary, secondary = candidate["primary"], candidate["secondary"]
+        label = "video" if catalog[ad_id]["media_path"].lower().endswith(".mp4") else ad_id
+        if not catalog[ad_id]["media_path"]:
+            label = f"text ad {ad_id}"
+        primary_value = f"${primary['value']:,.2f}" if primary["unit"] == "USD" else f"{primary['value']:,g}"
+        parts.append(f"Book ${amount:,.2f} for the {candidate['region']} {label} at "
+                     f"{primary_value} {primary_label} and {secondary['value']:g}% {secondary_label}.")
+    for key, candidate in candidates.items():
+        if not candidate["eligible"] or key in funded:
+            continue
+        secondary = candidate["secondary"]
+        ad_id, _ = key
+        if secondary["meets_limit"] is False:
+            parts.append(f"{candidate['region']} {ad_id} misses the limit at {secondary['value']:g}% "
+                         f"against the {secondary['limit']:g}% threshold.")
+        elif secondary["status"] == "pending" and candidate["settles_on"]:
+            settles = max(candidate["settles_on"])
+            timing = f", after the {deadline} booking deadline" if deadline and settles > deadline else ""
+            parts.append(f"{candidate['region']} {ad_id} has a pending {secondary_label} "
+                         f"report that settles on {settles}{timing}.")
+    if unallocated and funded and all(
+        candidate["ad_cap_usd"] is not None and funded.get(key, 0) >= candidate["ad_cap_usd"]
+        for key, candidate in candidates.items() if can_fund(candidate)
+    ):
+        parts.append(f"Leave ${unallocated:,.2f} unallocated because supported bookings reached their caps.")
+    elif unallocated:
+        parts.append(f"Leave ${unallocated:,.2f} unallocated.")
+    return " ".join(parts)
+
+
+def choose_media(store, performance, candidate_rows, model, windows_ocr):
     ads = {row["ad_id"]: row for row in performance["ads"] if row["media_path"]}
     options = []
     for key, candidate in candidate_rows.items():
@@ -191,17 +251,17 @@ def choose_media(store, performance, candidate_rows, model):
     if not options:
         return None
     _, _, ad_id, segments = max(options, key=lambda option: option[:3])
-    return inspect_creative(store.dataset, ads[ad_id], segments, model)
+    return inspect_creative(store.dataset, ads[ad_id], segments, model, windows_ocr)
 
 
-def run_request(store, request, model):
+def run_request(store, request, model, windows_ocr=False):
     first_call = len(model.calls)
     brief = store.brief(request)
     performance = store.performance(request)
     by_pair = candidates(request, performance)
     candidate_rows = {candidate_key(*pair): data for pair, data in by_pair.items()}
     arm_metrics = comparison_arms(request, performance)
-    creative = choose_media(store, performance, candidate_rows, model)
+    creative = choose_media(store, performance, candidate_rows, model, windows_ocr)
     model_input = {
         "request": request, "brief": brief["text"],
         "candidates": {
@@ -217,7 +277,7 @@ def run_request(store, request, model):
         ],
         "inspected_creative": creative,
     }
-    plan = model.ask("plan", PLANNER_PROMPT, model_input, PLANNER_SCHEMA)
+    plan = model.ask("plan", PLANNER_PROMPT, model_input, planner_schema(candidate_rows))
     allocations, unallocated = allocate(request, plan["ranked_bookings"], candidate_rows)
     comparisons = attach_comparisons(plan, arm_metrics)
     recommendations, sources = attach_creative(request, plan, creative, comparisons)
@@ -230,7 +290,7 @@ def run_request(store, request, model):
         ],
         "creative_recommendations_json": recommendations, "comparisons_json": comparisons,
         "evidence_refs_json": evidence_refs(request, brief, performance, comparisons, sources),
-        "rationale": " ".join(plan["rationale"].split()),
+        "rationale": summarize_decision(request, allocations, unallocated, by_pair, performance["ads"]),
     }
     trace = {
         "request": request, "tools": [
@@ -266,6 +326,7 @@ def main():
     parser.add_argument("--model", default=os.getenv("CAMPAIGN_MODEL", "gemma4:e4b"))
     parser.add_argument("--vision-model", help="Override the model used to inspect local media")
     parser.add_argument("--vision-cpu", action="store_true", help="Use CPU inference for media inspection")
+    parser.add_argument("--windows-ocr", action="store_true", help="Use Windows OCR for text visible in media")
     args = parser.parse_args()
     requests = csv_rows(args.requests or args.dataset / "marketing_requests.csv")
     selected = [request for request in requests if args.case is None or request["case_id"] == args.case]
@@ -276,7 +337,7 @@ def main():
     args.traces.mkdir(parents=True, exist_ok=True)
     rows = []
     for request in selected:
-        row, trace = run_request(store, request, model)
+        row, trace = run_request(store, request, model, args.windows_ocr)
         rows.append(row)
         trace_path = args.traces / f"{request['case_id']}.json"
         trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
