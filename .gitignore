@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+/dataset/
+/output.csv
+/log.txt
+/code/traces/
+/code/evaluation/evaluation.md
+/code/evaluation/usage_report.md
+*.zip
