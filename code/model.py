@@ -24,23 +24,16 @@ def array_schema(items):
 
 
 class Ollama:
-    def __init__(self, url, model, vision_model=None, vision_cpu=False):
+    def __init__(self, url, model):
         self.url = url.rstrip("/")
         self.model = model
-        self.vision_model = vision_model or model
-        self.vision_cpu = vision_cpu
         self.calls = []
 
-    def ask(self, stage, instructions, evidence, schema, images=()):
-        message = {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}
-        if images:
-            message["images"] = list(images)
-        model = self.vision_model if images else self.model
-        options = {"temperature": 0, "num_ctx": 4096, "num_predict": 1200}
-        if images and self.vision_cpu:
-            options["num_gpu"] = 0
+    def ask(self, stage, instructions, evidence, schema, max_tokens=1200):
+        message = {"role": "user", "content": json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))}
+        options = {"temperature": 0, "num_ctx": 4096, "num_predict": max_tokens}
         payload = {
-            "model": model, "stream": False, "think": False, "format": schema,
+            "model": self.model, "stream": False, "think": False, "format": schema,
             "options": options,
             "messages": [{"role": "system", "content": instructions}, message],
         }
@@ -57,10 +50,11 @@ class Ollama:
             raise RuntimeError(f"Cannot reach Ollama at {self.url}: {exc.reason}") from exc
         content = result["message"]["content"]
         self.calls.append({
-            "provider": "Ollama", "model": result.get("model", model), "stage": stage,
+            "provider": "Ollama", "model": result.get("model", self.model), "stage": stage,
             "input_tokens": result.get("prompt_eval_count", 0),
             "output_tokens": result.get("eval_count", 0),
-            "image_count": len(images), "response": content,
+            "response": content,
+            "duration_ms": round(result.get("total_duration", 0) / 1_000_000),
         })
         try:
             return json.loads(content)
@@ -134,23 +128,3 @@ def recognize_windows_text(image):
         if result.returncode:
             raise RuntimeError(f"Windows OCR failed: {result.stderr.strip()}")
         return result.stdout.strip()
-
-
-def inspect_creative(dataset, ad, segments, model, windows_ocr=False):
-    metadata = {key: ad[key] for key in ("ad_id", "ad_copy", "cta", "media_path")}
-    if not ad["media_path"]:
-        return {"ad": metadata, "frames": [], "method": "catalog"}
-    frames, images = load_frames(dataset, ad["media_path"], segments)
-    if windows_ocr:
-        method = "windows_ocr"
-        observation = {"visible_scene": "", "exact_visible_text": recognize_windows_text(images[0])}
-    else:
-        method = "ollama"
-        observation = model.ask(
-            "inspect_creative",
-            "Inspect this still image from an ad. Describe visible people, objects and actions, "
-            "and transcribe any prominent readable on-screen text verbatim. Use an empty string "
-            "if the text is illegible. Never guess unseen objects or dialogue.",
-            {"frame": frames[0]}, object_schema(visible_scene=STRING, exact_visible_text=STRING), images,
-        )
-    return {"ad": metadata, "method": method, "frames": [{**frames[0], "observation": observation}]}

@@ -3,7 +3,9 @@ __pycache__/
 .venv/
 .env
 /dataset/
+/.campaign-cache/
 /output.csv
+/sample.csv
 /log.txt
 /code/traces/
 /code/evaluation/evaluation.md

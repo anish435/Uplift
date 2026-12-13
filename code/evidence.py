@@ -2,10 +2,14 @@
 
 import csv
 import operator
+import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
+
+from rules import signed_contribution
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,7 +66,20 @@ class EvidenceStore:
                      AND d.delivery_date<=? ORDER BY d.delivery_id""",
                 case_id, campaign, cutoff,
             )
-            delivery_ids = [delivery["delivery_id"] for delivery in deliveries]
+            explicit_ids = set(re.findall(r"\bdelivery_\d+\b", request["question"], re.I))
+            peer_requested = bool(re.search(r"\b(?:peer|benchmark|competitor)\b", request["question"], re.I))
+            peers = []
+            if explicit_ids or peer_requested:
+                peers = query(
+                    """SELECT d.*, a.ad_copy, a.cta, a.media_path, a.brand,
+                              s.country, s.region, s.audience, s.platform, s.channel, s.language
+                       FROM delivery_report d JOIN case_scopes s USING (scope_id) JOIN ads a USING (ad_id)
+                       WHERE a.campaign_id=? AND a.ad_source='peer' AND d.delivery_date<=?
+                       ORDER BY d.delivery_date DESC, d.delivery_id""",
+                    campaign, cutoff,
+                )
+                peers = ([d for d in peers if d["delivery_id"] in explicit_ids] if explicit_ids else peers[:2])
+            delivery_ids = [delivery["delivery_id"] for delivery in deliveries + peers]
             slots = ",".join("?" for _ in delivery_ids)
             outcomes = query(
                 f"""SELECT * FROM outcome_reports WHERE delivery_id IN ({slots})
@@ -73,6 +90,11 @@ class EvidenceStore:
                 f"""SELECT * FROM secondary_reports WHERE delivery_id IN ({slots})
                     AND metric=? AND reported_on<=? ORDER BY reported_on, report_id""",
                 *delivery_ids, secondary, cutoff,
+            )
+            funnels = query(
+                f"""SELECT * FROM outcome_reports WHERE delivery_id IN ({slots})
+                    AND stage='funnel' AND reported_on<=? ORDER BY reported_on, report_id""",
+                *delivery_ids, cutoff,
             )
             limits = query(
                 """SELECT l.* FROM ad_limits l JOIN case_scopes s USING (scope_id)
@@ -95,7 +117,7 @@ class EvidenceStore:
                 campaign,
             )
 
-        by_delivery = {delivery["delivery_id"]: delivery for delivery in deliveries}
+        by_delivery = {delivery["delivery_id"]: delivery for delivery in deliveries + peers}
         for name, reports in (("outcome", outcomes), ("secondary", secondaries)):
             latest = {report["delivery_id"]: report for report in reports}
             for delivery_id, delivery in by_delivery.items():
@@ -108,6 +130,10 @@ class EvidenceStore:
             "scopes": scopes, "deliveries": deliveries, "ads": ads,
             "limits": list({(r["ad_id"], r["scope_id"]): r for r in limits}.values()),
             "comparisons": comparisons, "segments": list(latest_segments.values()),
+            "peers": peers, "funnels": list({
+                (report["delivery_id"], report["event"]): report for report in funnels
+            }.values()),
+            "requested_delivery_ids": sorted(explicit_ids),
         }
 
 
@@ -128,7 +154,7 @@ def report_status(reports, value_column, denominator_column=None):
     return measured, status
 
 
-def summarize(request, deliveries):
+def summarize(request, deliveries, signed_value=None):
     objective = request["objective"]
     outcome, primary_status = report_status([d["outcome"] for d in deliveries], "count")
     outcome_ids = {report["delivery_id"] for report in outcome}
@@ -136,16 +162,19 @@ def summarize(request, deliveries):
     measured_spend = round(sum(d["spend_usd"] for d in deliveries if d["delivery_id"] in outcome_ids), 2)
     count = sum(report["count"] for report in outcome) if outcome else None
     cost = measured_spend / count if count else None
+    unit_contribution = None
     if objective == "cost_per_outcome":
         primary_value, unit = cost, "USD"
     elif objective == "max_confirmed_outcomes":
         primary_value, unit = count, "count"
     elif objective == "net_value":
-        value = request.get("outcome_value_usd")
+        value = signed_value if signed_value is not None else request.get("outcome_value_usd")
         incentive = request.get("incentive_cost_usd")
+        if value not in (None, ""):
+            unit_contribution = Decimal(str(value)) - Decimal(str(incentive or 0))
         primary_value = (
-            count * (float(value) - float(incentive or 0)) - measured_spend
-            if value and count is not None else None
+            float(count * unit_contribution - Decimal(str(measured_spend)))
+            if unit_contribution is not None and count is not None else None
         )
         unit = "USD"
     else:
@@ -172,6 +201,7 @@ def summarize(request, deliveries):
         "spend_usd": spend, "measured_spend_usd": measured_spend, "qualifying_outcomes": count,
         "secondary_numerator": numerator, "secondary_denominator": denominator,
         "cost_per_outcome": cost,
+        "unit_contribution_usd": float(unit_contribution) if unit_contribution is not None else None,
         "settles_on": sorted({r["settles_on"] for d in deliveries for r in (d["outcome"], d["secondary"])
                               if r and r["settles_on"]}),
     }
@@ -185,8 +215,8 @@ def candidates(request, performance):
         groups[delivery["ad_id"], delivery["scope_id"]].append(delivery)
     results = {}
     for (ad_id, scope_id), deliveries in sorted(groups.items()):
-        metrics = summarize(request, deliveries)
         limit = limits.get((ad_id, scope_id), {})
+        metrics = summarize(request, deliveries, signed_contribution(request, limit, ad_id))
         scope = scopes[scope_id]
         caps = [scope["max_spend_usd"], limit.get("max_spend_usd")]
         capacity = limit.get("remaining_capacity")
@@ -198,28 +228,25 @@ def candidates(request, performance):
             "scope_cap_usd": scope["max_spend_usd"],
             "ad_cap_usd": min((cap for cap in caps if cap is not None), default=None),
             "delivery_ids": [delivery["delivery_id"] for delivery in deliveries],
+            "limit_id": limit.get("limit_id"), "limit_reason": limit.get("reason", ""),
+            "quote_usd": limit.get("max_spend_usd"),
         }
     return results
 
 
-def can_fund(candidate):
-    return (
-        candidate["eligible"] and candidate["primary"]["status"] == "confirmed"
-        and (candidate["qualifying_outcomes"] or 0) > 0
-        and candidate["secondary"]["meets_limit"] is True
-        and (candidate["ad_cap_usd"] is None or candidate["ad_cap_usd"] > 0)
-    )
-
-
 def comparison_arms(request, performance):
     groups = defaultdict(lambda: defaultdict(list))
-    deliveries = {d["delivery_id"]: d for d in performance["deliveries"]}
+    deliveries = {d["delivery_id"]: d for d in performance["deliveries"] + performance.get("peers", [])}
+    limits = {(row["ad_id"], row["scope_id"]): row for row in performance["limits"]}
     for row in performance["comparisons"]:
         groups[row["comparison_id"]][row["arm_id"]].append(deliveries[row["delivery_id"]])
     return {
         comparison_id: [
             {"arm_id": arm_id, "delivery_ids": [delivery["delivery_id"] for delivery in arm_deliveries],
-             **summarize(request, arm_deliveries)}
+             **summarize(request, arm_deliveries, signed_contribution(
+                 request, limits.get((arm_deliveries[0]["ad_id"], arm_deliveries[0]["scope_id"]), {}),
+                 arm_deliveries[0]["ad_id"],
+             ))}
             for arm_id, arm_deliveries in arms.items()
         ]
         for comparison_id, arms in groups.items() if len(arms) >= 2
